@@ -523,6 +523,73 @@ import Testing
     }
 
     @Test
+    func rtmpPipelineSurvivesVideoSessionRestartsAndVideoIngressStalls() async {
+        let stream = RTMPStream(connection: RTMPConnection())
+        let pipeline = await stream.encodedMediaPipelineForTesting
+
+        #expect(RTMPStream.encodedMediaPipelineRecoveryPolicy == .resilient)
+        #expect(pipeline.recoveryPolicy.recreatesVideoSessionOnRestartRequest)
+        #expect(pipeline.recoveryPolicy.dropsVideoInputOnIngressOverflow)
+    }
+
+    @Test
+    func midEpochVideoFormatChangeSendsNewSequenceHeaderBeforeTheChangedFrame() async throws {
+        let stream = RTMPStream(connection: RTMPConnection())
+        let observer = LegacyObserver()
+        let messageProbe = MessageProbe()
+        await stream.addEncodedOutput(observer)
+        await stream.setOutputMessageHandlerForTesting { _, timestamp, payload in
+            messageProbe.record(timestamp: timestamp, payload: payload)
+        }
+        let beforeRestart = try #require(Self.makeCompressedVideoSampleBuffer(
+            payload: [0, 0, 0, 2, 0x65, 0x88],
+            presentationTimeStamp: CMTime(value: 1, timescale: 30),
+            decodeTimeStamp: .invalid
+        ))
+        // A recreated encoder session can announce different parameter sets.
+        let afterRestart = try #require(Self.makeCompressedVideoSampleBuffer(
+            payload: [0, 0, 0, 2, 0x65, 0x99],
+            presentationTimeStamp: CMTime(value: 2, timescale: 30),
+            decodeTimeStamp: .invalid,
+            sps: [0x67, 0x42, 0x00, 0x1f, 0xe9, 0x01, 0x40, 0x7b, 0x20]
+        ))
+        let beforeFormat = try #require(beforeRestart.formatDescription)
+        let afterFormat = try #require(afterRestart.formatDescription)
+        #expect(CMFormatDescriptionEqual(
+            beforeFormat,
+            otherFormatDescription: afterFormat
+        ) == false)
+        let epoch = UUID()
+
+        try await stream.deliverEncodedMediaSampleForTesting(.init(
+            codecEpoch: epoch,
+            formatEpoch: 0,
+            deliverySequence: 1,
+            sampleBuffer: beforeRestart
+        ))
+        try await stream.deliverEncodedMediaSampleForTesting(.init(
+            codecEpoch: epoch,
+            formatEpoch: 1,
+            deliverySequence: 2,
+            sampleBuffer: afterRestart
+        ))
+
+        #expect(observer.samples.count == 2)
+        #expect(observer.samples.first === beforeRestart)
+        #expect(observer.samples.last === afterRestart)
+        let messages = messageProbe.messages
+        try #require(messages.count == 4)
+        #expect(messages.map(\.timestamp) == [0, 0, 0, 33])
+        #expect(messages[2].payloadFingerprint != messages[0].payloadFingerprint)
+        #expect(messages[1].payloadFingerprint.suffix(
+            Self.payloadFingerprint(beforeRestart).count
+        ) == Self.payloadFingerprint(beforeRestart))
+        #expect(messages[3].payloadFingerprint.suffix(
+            Self.payloadFingerprint(afterRestart).count
+        ) == Self.payloadFingerprint(afterRestart))
+    }
+
+    @Test
     func publishingRTMPSettingsAllowAdaptiveChangesAndRejectCodecRestarts() async throws {
         let stream = RTMPStream(connection: RTMPConnection())
         let token = await stream.beginPublishSessionForTesting()
@@ -1022,9 +1089,9 @@ import Testing
     private static func makeCompressedVideoSampleBuffer(
         payload: [UInt8],
         presentationTimeStamp: CMTime,
-        decodeTimeStamp: CMTime
+        decodeTimeStamp: CMTime,
+        sps: [UInt8] = [0x67, 0x42, 0x00, 0x1e, 0xe9, 0x01, 0x40, 0x7b, 0x20]
     ) -> CMSampleBuffer? {
-        let sps: [UInt8] = [0x67, 0x42, 0x00, 0x1e, 0xe9, 0x01, 0x40, 0x7b, 0x20]
         let pps: [UInt8] = [0x68, 0xce, 0x3c, 0x80]
         var formatDescription: CMFormatDescription?
         let formatStatus = sps.withUnsafeBytes { spsBuffer in

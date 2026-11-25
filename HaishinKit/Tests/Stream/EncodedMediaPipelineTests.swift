@@ -1132,6 +1132,313 @@ import Testing
         try await pipeline.stopEncoding()
     }
 
+    @Test func resilientPolicyRecreatesVideoSessionOnCodecRestartRequest() async throws {
+        let pipeline = EncodedMediaPipeline(
+            outgoing: OutgoingStream(),
+            recoveryPolicy: .resilient
+        )
+        let output = OutputSpy()
+        var settings = Self.videoSettings
+        settings.maxKeyFrameIntervalDuration = 30
+        try await pipeline.setVideoSettings(settings)
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+        let mixer = MediaMixer()
+
+        for frame in 1...2 {
+            pipeline.mixer(
+                mixer,
+                didOutput: try #require(Self.makeVideoSampleBuffer(
+                    presentationTimeStamp: CMTime(value: CMTimeValue(frame), timescale: 30)
+                ))
+            )
+        }
+        try await Self.waitUntil { output.videoSamples.count == 2 }
+
+        // A changed input format invalidates the running session: the same
+        // codec-restart request a return from background or the end of an
+        // audio-session interruption raises.
+        for frame in 3...4 {
+            pipeline.mixer(
+                mixer,
+                didOutput: try #require(Self.makeVideoSampleBuffer(
+                    presentationTimeStamp: CMTime(value: CMTimeValue(frame), timescale: 30),
+                    size: 96
+                ))
+            )
+        }
+        try await Self.waitUntil { output.videoSamples.count == 4 }
+        #expect(output.terminalEvents.isEmpty)
+        try await pipeline.stopEncoding()
+
+        let videoSamples = output.videoSamples
+        #expect(videoSamples.map(\.sampleBuffer.isNotSync) == [false, true, false, true])
+        #expect(videoSamples[2].sampleBuffer.presentationTimeStamp == CMTime(value: 3, timescale: 30))
+        #expect(videoSamples[2].sampleBuffer.formatDescription?.mediaSubType == .h264)
+        #expect(Set(videoSamples.map(\.codecEpoch)).count == 1)
+        #expect(output.terminalEvents.count == 1)
+    }
+
+    @Test func strictPolicyStillEndsEpochWhenVideoSessionNeedsRecreation() async throws {
+        // The public initializer is what local memory recording uses.
+        let pipeline = EncodedMediaPipeline()
+        #expect(pipeline.recoveryPolicy == .strict)
+        let output = OutputSpy()
+        try await pipeline.setVideoSettings(Self.videoSettings)
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+        let mixer = MediaMixer()
+
+        pipeline.mixer(
+            mixer,
+            didOutput: try #require(Self.makeVideoSampleBuffer(
+                presentationTimeStamp: CMTime(value: 1, timescale: 30)
+            ))
+        )
+        try await Self.waitUntil { output.videoSamples.count == 1 }
+        pipeline.mixer(
+            mixer,
+            didOutput: try #require(Self.makeVideoSampleBuffer(
+                presentationTimeStamp: CMTime(value: 2, timescale: 30),
+                size: 96
+            ))
+        )
+        try await Self.waitUntil { output.terminalEvents.count == 1 }
+
+        #expect(output.videoSamples.count == 1)
+        do {
+            try await pipeline.stopEncoding()
+            Issue.record("Expected the strict policy to end the epoch on a codec restart request")
+        } catch VTSessionError.codecRestartRequired {
+            // Expected: a segment writer cannot take a new format inside one epoch.
+        } catch {
+            Issue.record("Unexpected terminal error: \(error)")
+        }
+    }
+
+    @Test func resilientPolicyStillEndsEpochWhenAudioConverterNeedsRecreation() async throws {
+        // Only the video session is recreated; audio stays strict.
+        try await Self.expectAudioConverterRestartEndsEpoch(recoveryPolicy: .resilient)
+    }
+
+    @Test func strictPolicyStillEndsEpochWhenAudioConverterNeedsRecreation() async throws {
+        try await Self.expectAudioConverterRestartEndsEpoch(recoveryPolicy: .strict)
+    }
+
+    @Test func resilientPolicyDropsVideoIngressOverflowAndKeepsTheEpochRunning() async throws {
+        let outgoing = ControlledOutgoing()
+        outgoing.automaticallyCompleteVideoInputOnFinish = true
+        outgoing.blockNextEncodedVideoAppend()
+        let pipeline = EncodedMediaPipeline(
+            outgoing: outgoing,
+            ingressConfiguration: .init(
+                audioCapacity: 8,
+                videoCapacity: 1
+            ),
+            recoveryPolicy: .resilient
+        )
+        let output = OutputSpy()
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+
+        try await Self.overflowVideoIngress(of: pipeline, blockedOutgoing: outgoing)
+        try await Self.waitUntil {
+            outgoing.appendedVideoPresentationTimeStamps.count == 2
+        }
+        #expect(pipeline.droppedVideoFrameCountForTesting == 2)
+
+        pipeline.mixer(
+            MediaMixer(),
+            didOutput: try #require(Self.makeVideoSampleBuffer(
+                presentationTimeStamp: CMTime(value: 4, timescale: 30)
+            ))
+        )
+        try await Self.waitUntil {
+            outgoing.appendedVideoPresentationTimeStamps.count == 3
+        }
+        #expect(outgoing.didStopRunning == false)
+        #expect(output.terminalEvents.isEmpty)
+        try await pipeline.stopEncoding()
+
+        #expect(outgoing.appendedVideoPresentationTimeStamps == [0, 1, 4].map {
+            CMTime(value: $0, timescale: 30)
+        })
+        #expect(outgoing.videoRestartAllowingAppendCount == 3)
+    }
+
+    @Test func strictPolicyStillEndsTheEpochOnVideoIngressOverflow() async throws {
+        let outgoing = ControlledOutgoing()
+        outgoing.automaticallyCompleteVideoInputOnFinish = true
+        outgoing.blockNextEncodedVideoAppend()
+        let pipeline = EncodedMediaPipeline(
+            outgoing: outgoing,
+            ingressConfiguration: .init(
+                audioCapacity: 8,
+                videoCapacity: 1
+            ),
+            recoveryPolicy: .strict
+        )
+        let output = OutputSpy()
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+
+        try await Self.overflowVideoIngress(of: pipeline, blockedOutgoing: outgoing)
+        try await Self.waitUntil {
+            outgoing.didStopRunning && output.terminalEvents.count == 1
+        }
+
+        #expect(pipeline.droppedVideoFrameCountForTesting == 0)
+        do {
+            try await pipeline.stopEncoding()
+            Issue.record("Expected the strict policy to end the epoch on video ingress overflow")
+        } catch EncodedMediaPipeline.Error.videoIngressOverflow {
+            #expect(outgoing.appendedVideoPresentationTimeStamps == [0, 1].map {
+                CMTime(value: $0, timescale: 30)
+            })
+        } catch {
+            Issue.record("Unexpected terminal error: \(error)")
+        }
+        #expect(outgoing.videoRestartAllowingAppendCount == 0)
+    }
+
+    @Test func resilientPolicyStillEndsTheEpochOnAudioIngressOverflow() async throws {
+        // Only raw video frames are dropped; audio stays strict.
+        try await Self.expectAudioIngressOverflowEndsEpoch(recoveryPolicy: .resilient)
+    }
+
+    @Test func strictPolicyStillEndsTheEpochOnAudioIngressOverflow() async throws {
+        try await Self.expectAudioIngressOverflowEndsEpoch(recoveryPolicy: .strict)
+    }
+
+    private static func expectAudioConverterRestartEndsEpoch(
+        recoveryPolicy: EncodedMediaPipelineRecoveryPolicy
+    ) async throws {
+        let pipeline = EncodedMediaPipeline(
+            outgoing: OutgoingStream(),
+            ingressConfiguration: .init(
+                audioCapacity: 64,
+                videoCapacity: 3
+            ),
+            recoveryPolicy: recoveryPolicy
+        )
+        let output = OutputSpy()
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+        let mixer = MediaMixer()
+
+        pipeline.mixer(
+            mixer,
+            didOutput: try #require(AVAudioPCMBufferFactory.makeSinWave(44_100)),
+            when: AVAudioTime(sampleTime: 0, atRate: 44_100)
+        )
+        pipeline.mixer(
+            mixer,
+            didOutput: try #require(AVAudioPCMBufferFactory.makeSinWave(48_000)),
+            when: AVAudioTime(sampleTime: 1_024, atRate: 48_000)
+        )
+        try await Self.waitUntil { output.terminalEvents.count == 1 }
+
+        do {
+            try await pipeline.stopEncoding()
+            Issue.record("Expected an audio converter restart request to end the epoch")
+        } catch AudioCodecError.codecRestartRequired {
+            // Expected terminal failure.
+        } catch {
+            Issue.record("Unexpected terminal error: \(error)")
+        }
+    }
+
+    private static func expectAudioIngressOverflowEndsEpoch(
+        recoveryPolicy: EncodedMediaPipelineRecoveryPolicy
+    ) async throws {
+        let outgoing = ControlledOutgoing()
+        outgoing.automaticallyCompleteVideoInputOnFinish = true
+        outgoing.blockNextAudioAppend()
+        let pipeline = EncodedMediaPipeline(
+            outgoing: outgoing,
+            ingressConfiguration: .init(
+                audioCapacity: 1,
+                videoCapacity: 3
+            ),
+            recoveryPolicy: recoveryPolicy
+        )
+        let output = OutputSpy()
+        await pipeline.addOutput(output)
+        try await pipeline.startEncoding()
+
+        try await Self.overflowAudioIngress(of: pipeline, blockedOutgoing: outgoing)
+        try await Self.waitUntil {
+            outgoing.didStopRunning && output.terminalEvents.count == 1
+        }
+
+        do {
+            try await pipeline.stopEncoding()
+            Issue.record("Expected audio ingress overflow to end the epoch")
+        } catch EncodedMediaPipeline.Error.audioIngressOverflow {
+            #expect(outgoing.appendedAudioSampleTimes == [0, 1_024])
+        } catch {
+            Issue.record("Unexpected terminal error: \(error)")
+        }
+        #expect(pipeline.droppedVideoFrameCountForTesting == 0)
+    }
+
+    /// Blocks the encoder on frame 0, fills the single-slot ingress with
+    /// frame 1 and pushes frames 2 and 3 into a full ingress.
+    private static func overflowVideoIngress(
+        of pipeline: EncodedMediaPipeline,
+        blockedOutgoing outgoing: ControlledOutgoing
+    ) async throws {
+        let mixer = MediaMixer()
+        pipeline.mixer(
+            mixer,
+            didOutput: try #require(Self.makeVideoSampleBuffer(
+                presentationTimeStamp: CMTime(value: 0, timescale: 30)
+            ))
+        )
+        try await Self.waitUntil {
+            outgoing.isEncodedVideoAppendBlocked
+        }
+        for sequence in 1...3 {
+            pipeline.mixer(
+                mixer,
+                didOutput: try #require(Self.makeVideoSampleBuffer(
+                    presentationTimeStamp: CMTime(value: CMTimeValue(sequence), timescale: 30)
+                ))
+            )
+        }
+        outgoing.releaseBlockedEncodedVideoAppend()
+    }
+
+    /// Blocks the encoder on the buffer at sample 0, fills the single-slot
+    /// ingress with the buffer at 1024 and pushes 2048 and 3072 into a full
+    /// ingress.
+    private static func overflowAudioIngress(
+        of pipeline: EncodedMediaPipeline,
+        blockedOutgoing outgoing: ControlledOutgoing
+    ) async throws {
+        let mixer = MediaMixer()
+        let buffer = try #require(AVAudioPCMBufferFactory.makeSinWave())
+        pipeline.mixer(
+            mixer,
+            didOutput: buffer,
+            when: AVAudioTime(sampleTime: 0, atRate: 44_100)
+        )
+        try await Self.waitUntil {
+            outgoing.isAudioAppendBlocked
+        }
+        for sequence in 1...3 {
+            pipeline.mixer(
+                mixer,
+                didOutput: buffer,
+                when: AVAudioTime(
+                    sampleTime: AVAudioFramePosition(sequence * 1_024),
+                    atRate: 44_100
+                )
+            )
+        }
+        outgoing.releaseBlockedAudioAppend()
+    }
+
     private static var videoSettings: VideoCodecSettings {
         .init(
             videoSize: .init(width: 64, height: 64),
@@ -1317,6 +1624,13 @@ import Testing
         var stopRunningError: (any Swift.Error)?
 
         private var storedVideoKeyFrameRequestCount = 0
+        private var storedVideoRestartAllowingAppendCount = 0
+
+        var videoRestartAllowingAppendCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedVideoRestartAllowingAppendCount
+        }
 
         var didRequestVideoInputFinish: Bool {
             lock.lock()
@@ -1428,6 +1742,18 @@ import Testing
                 storedIsAudioAppendBlocked = false
                 lock.unlock()
             }
+        }
+
+        func appendEncodedVideo(
+            _ sampleBuffer: CMSampleBuffer,
+            allowingCodecRestart: Bool
+        ) throws {
+            if allowingCodecRestart {
+                lock.withLock {
+                    storedVideoRestartAllowingAppendCount += 1
+                }
+            }
+            try appendEncodedVideo(sampleBuffer)
         }
 
         func blockNextAudioAppend() {
@@ -1719,13 +2045,14 @@ import Testing
     }
 
     private static func makeVideoSampleBuffer(
-        presentationTimeStamp: CMTime
+        presentationTimeStamp: CMTime,
+        size: Int = 64
     ) -> CMSampleBuffer? {
         var pixelBuffer: CVPixelBuffer?
         guard CVPixelBufferCreate(
             kCFAllocatorDefault,
-            64,
-            64,
+            size,
+            size,
             kCVPixelFormatType_32BGRA,
             [
                 kCVPixelBufferIOSurfacePropertiesKey: [:]

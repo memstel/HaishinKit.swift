@@ -353,6 +353,11 @@ public actor RTMPStream {
     static let supportedAudioCodecs: [AudioCodecSettings.Format] = [.aac, .opus]
     static let supportedVideoCodecs: [VideoCodecSettings.Format] = VideoCodecSettings.Format.allCases
     package static let encodedMediaOutputIngressPolicy = EncodedMediaOutputIngressPolicy.authoritative
+    /// A live publish survives a video session restart (return from
+    /// background, end of an audio-session interruption) and a short video
+    /// encoder stall: a changed encoded video format is announced with a new
+    /// sequence header. Audio restarts and audio stalls still end the publish.
+    package static let encodedMediaPipelineRecoveryPolicy = EncodedMediaPipelineRecoveryPolicy.resilient
 
     /// The RTMPStream metadata.
     public private(set) var metadata: AMFArray = .init(count: 0)
@@ -496,7 +501,10 @@ public actor RTMPStream {
         self.fcPublishName = fcPublishName
         self.requestTimeout = connection.requestTimeout
         self.outgoing = outgoing
-        self.encodedMediaPipeline = EncodedMediaPipeline(outgoing: outgoing)
+        self.encodedMediaPipeline = EncodedMediaPipeline(
+            outgoing: outgoing,
+            recoveryPolicy: Self.encodedMediaPipelineRecoveryPolicy
+        )
         Task {
             await connection.addStream(self)
             if await connection.connected {
