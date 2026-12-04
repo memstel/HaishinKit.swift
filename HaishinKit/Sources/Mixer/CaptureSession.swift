@@ -19,6 +19,10 @@ protocol CaptureSessionConvertible: Runner {
     func attachCapture(_ capture: (any DeviceUnit)?)
     @available(tvOS 17.0, *)
     func detachCapture(_ capture: (any DeviceUnit)?)
+    /// The parts of the capture (input, output, connection) that are not in the session;
+    /// empty when the capture is attached.
+    @available(tvOS 17.0, *)
+    func detachedParts(of capture: (any DeviceUnit)?) -> [String]
     @available(tvOS 17.0, *)
     func configuration(_ lambda: (_ session: AVCaptureSession) throws -> Void) rethrows
     @available(tvOS 17.0, *)
@@ -224,12 +228,34 @@ extension CaptureSession: CaptureSessionConvertible {
     }
 
     @available(tvOS 17.0, *)
+    func detachedParts(of capture: (any DeviceUnit)?) -> [String] {
+        guard let capture else {
+            return []
+        }
+        var parts: [String] = []
+        if let input = capture.input, !session.inputs.contains(input) {
+            parts.append("input")
+        }
+        if let output = capture.output, !session.outputs.contains(output) {
+            parts.append("output")
+        }
+        #if !os(visionOS)
+        // The same test detachCapture uses for the connection.
+        if let connection = capture.connection, capture.output?.connections.contains(connection) != true {
+            parts.append("connection")
+        }
+        #endif
+        return parts
+    }
+
+    @available(tvOS 17.0, *)
     func startRunningIfNeeded() {
         guard isRunning && !session.isRunning else {
             return
         }
+        // isRunning stays the intent: a start that fails now (e.g. while interrupted) must not
+        // stop every later startRunningIfNeeded() from trying again.
         session.startRunning()
-        isRunning = session.isRunning
     }
 
     @available(tvOS 17.0, *)
@@ -285,7 +311,9 @@ extension CaptureSession: Runner {
         if #available(tvOS 17.0, *) {
             addSessionObservers(session)
             session.startRunning()
-            isRunning = session.isRunning
+            // The intent, as in startRunningIfNeeded(): a first start that fails (e.g. while a
+            // call holds the microphone) is retried by later startRunningIfNeeded() calls.
+            isRunning = true
         } else {
             isRunning = true
         }
@@ -336,6 +364,11 @@ final class NullCaptureSession: CaptureSessionConvertible {
 
     @available(tvOS 17.0, *)
     func detachCapture(_ capture: (any DeviceUnit)?) {
+    }
+
+    @available(tvOS 17.0, *)
+    func detachedParts(of capture: (any DeviceUnit)?) -> [String] {
+        []
     }
 
     @available(tvOS 17.0, *)
