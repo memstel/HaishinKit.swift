@@ -54,6 +54,78 @@ import Testing
         }
     }
 
+    @Test func appendRecreatesSessionInsideRunningEpochWhenAllowed() throws {
+        var sessionCreationCount = 0
+        let codec = VideoCodec { _, _ in
+            sessionCreationCount += 1
+            return FailingSession()
+        }
+        _ = codec.outputStream
+        codec.startRunning()
+        try codec.appendOrThrow(
+            try #require(Self.makeVideoSampleBuffer(width: 16)),
+            allowingSessionRecreation: true
+        )
+
+        try codec.appendOrThrow(
+            try #require(Self.makeVideoSampleBuffer(width: 32)),
+            allowingSessionRecreation: true
+        )
+
+        #expect(sessionCreationCount == 2)
+        codec.stopRunning()
+    }
+
+    @Test func failureReportedByReplacedSessionCannotEndTheRunningEpoch() async throws {
+        let replacedSessionStatus: OSStatus = -12_903
+        let currentSessionStatus: OSStatus = -12_905
+        let replacedSession = InvalidationFailingSession(
+            invalidationStatus: replacedSessionStatus
+        )
+        let currentSession = DeferredCallbackSession()
+        var sessions: [any VTSessionConvertible] = [
+            replacedSession,
+            currentSession
+        ]
+        let codec = VideoCodec { _, _ in
+            sessions.removeFirst()
+        }
+        let terminalFailureStream = codec.terminalFailureStream
+        _ = codec.outputStream
+        codec.startRunning()
+        try codec.appendOrThrow(
+            try #require(Self.makeVideoSampleBuffer(
+                width: 16,
+                presentationTimeStamp: CMTime(value: 1, timescale: 30)
+            )),
+            allowingSessionRecreation: true
+        )
+
+        // The changed input format replaces the session; the replaced session
+        // reports a failure while it is being invalidated.
+        try codec.appendOrThrow(
+            try #require(Self.makeVideoSampleBuffer(
+                width: 32,
+                presentationTimeStamp: CMTime(value: 2, timescale: 30)
+            )),
+            allowingSessionRecreation: true
+        )
+        #expect(replacedSession.invalidationCount == 1)
+        currentSession.fail(status: currentSessionStatus)
+
+        var iterator = terminalFailureStream.makeAsyncIterator()
+        let failure = try #require(await iterator.next())
+        guard
+            let videoToolboxError = failure as? VTSessionError,
+            case let .failedToConvert(status) = videoToolboxError else {
+            Issue.record("Expected a VideoToolbox conversion failure")
+            codec.stopRunning()
+            return
+        }
+        #expect(status == currentSessionStatus)
+        codec.stopRunning()
+    }
+
     @Test func asynchronousCompressionCallbackFailureBecomesTerminalCodecFailure() async throws {
         let callbackStatus: OSStatus = -12_903
         let session = CallbackFailingSession(callbackStatus: callbackStatus)
@@ -218,6 +290,48 @@ import Testing
         }
     }
 
+    private final class InvalidationFailingSession: VTSessionConvertible {
+        private let invalidationStatus: OSStatus
+        private var failureHandler: (@Sendable (VTSessionError) -> Void)?
+        private(set) var invalidationCount = 0
+
+        init(invalidationStatus: OSStatus) {
+            self.invalidationStatus = invalidationStatus
+        }
+
+        func setOption(_ option: VTSessionOption) -> OSStatus {
+            noErr
+        }
+
+        func setOptions(_ options: Set<VTSessionOption>) -> OSStatus {
+            noErr
+        }
+
+        func convert(
+            _ sampleBuffer: CMSampleBuffer,
+            continuation: AsyncStream<CMSampleBuffer>.Continuation?
+        ) throws {
+        }
+
+        func convert(
+            _ sampleBuffer: CMSampleBuffer,
+            continuation: AsyncStream<CMSampleBuffer>.Continuation?,
+            forceKeyFrame: Bool,
+            failureHandler: @escaping @Sendable (VTSessionError) -> Void
+        ) throws {
+            self.failureHandler = failureHandler
+        }
+
+        func completeFrames() -> OSStatus {
+            noErr
+        }
+
+        func invalidate() {
+            invalidationCount += 1
+            failureHandler?(.failedToConvert(status: invalidationStatus))
+        }
+    }
+
     private final class FailingSession: VTSessionConvertible {
         private(set) var completeFramesCallCount = 0
         private(set) var convertCallCount = 0
@@ -262,7 +376,10 @@ import Testing
         }
     }
 
-    private static func makeVideoSampleBuffer(width: Int = 16) -> CMSampleBuffer? {
+    private static func makeVideoSampleBuffer(
+        width: Int = 16,
+        presentationTimeStamp: CMTime = CMTime(value: 1, timescale: 30)
+    ) -> CMSampleBuffer? {
         var pixelBuffer: CVPixelBuffer?
         guard CVPixelBufferCreate(
             kCFAllocatorDefault,
@@ -284,7 +401,7 @@ import Testing
         }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: presentationTimeStamp,
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?

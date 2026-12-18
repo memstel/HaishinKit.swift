@@ -134,10 +134,44 @@ public final actor MediaMixer {
     /// Camera frames in flight to the screen: a few per track at most (the screen keeps the newest three anyway).
     private static let screenInputBuffering = 8
 
+    #if os(iOS) || os(tvOS) || os(visionOS)
+    /// The result of ``resumeInterruptedAudio()``.
+    public enum AudioInterruptionResumeResult: Sendable, Equatable {
+        /// No audio session interruption keeps the audio capture detached.
+        case notInterrupted
+        /// The audio devices are attached to the capture session again.
+        case resumed
+        /// The capture session did not take every audio device back; the audio stays interrupted.
+        case failedToAttach
+        /// The audio devices are attached again, but the running mixer's capture session did not
+        /// start; the audio stays interrupted.
+        case captureNotRunning
+    }
+
+    /// True while an audio session interruption keeps audio from being captured.
+    ///
+    /// `.began` detaches the microphone so video keeps running during a call. Only `.ended` with
+    /// `.shouldResume` attaches it again, and iOS does not promise that end. Until then no audio samples
+    /// reach the outputs. The state outlives `stopRunning()`; ``resumeInterruptedAudio()`` and
+    /// attaching an audio device end it once the microphone is attached and the capture session of a
+    /// running mixer runs. With the `.manual` capture session mode nothing is detached; the state only
+    /// follows the interruption.
+    public private(set) var isAudioInterrupted = false
+    /// The last resume failure that was logged as a warning, so a retrying app does not repeat it.
+    private var loggedAudioResumeFailure: String?
+    #endif
+
     private var outputs: [any MediaMixerOutput] = []
     private var screenInput: AsyncStream<ScreenInput>.Continuation?
     private var subscriptions: [Task<Void, Never>] = []
     private var isInBackground = false
+    /// The capture session keeps its running intent after a failed start, so runtime errors that
+    /// every start repeats are bounded here.
+    private var runtimeErrorRestartPolicy = CaptureRuntimeErrorRestartPolicy()
+    private var didWarnRuntimeErrorRestartsUsedUp = false
+    /// Changes on every real `startCapturing()` / `stopCapturing()`: a delayed runtime-error restart
+    /// of an earlier capture run is dropped.
+    private var captureRunGeneration = 0
     private lazy var audioIO = AudioCaptureUnit(session, isMultiTrackAudioMixingEnabled: isMultiTrackAudioMixingEnabled)
     private lazy var videoIO = VideoCaptureUnit(session)
     private lazy var session: (any CaptureSessionConvertible) = captureSessionMode.makeSession()
@@ -205,6 +239,14 @@ public final actor MediaMixer {
         return try await withCheckedThrowingContinuation { continuation in
             do {
                 try audioIO.attachAudio(track, device: device, configuration: configuration)
+                #if os(iOS) || os(tvOS)
+                // Attaching a device is the app taking the audio back: it ends the interruption
+                // only as a resume does, with every device attached and capture running. A failure
+                // keeps the interruption (and is logged), so the app's next resume retries.
+                if isAudioInterrupted && device != nil && resumeAudioCapture() == .resumed {
+                    logger.info("Audio resumed after system interruption on attaching a device.")
+                }
+                #endif
                 continuation.resume()
             } catch {
                 continuation.resume(throwing: Error.failedToAttach(error))
@@ -326,6 +368,10 @@ public final actor MediaMixer {
             session.startRunningIfNeeded()
             return
         }
+        // A new capture run starts a new series of runtime-error restarts.
+        captureRunGeneration &+= 1
+        runtimeErrorRestartPolicy = CaptureRuntimeErrorRestartPolicy()
+        didWarnRuntimeErrorRestartsUsedUp = false
         session.startRunning()
         let synchronizationClock = session.synchronizationClock
         Task { @ScreenActor in
@@ -345,6 +391,9 @@ public final actor MediaMixer {
             return
         }
         session.stopRunning()
+        captureRunGeneration &+= 1
+        runtimeErrorRestartPolicy = CaptureRuntimeErrorRestartPolicy()
+        didWarnRuntimeErrorRestartsUsedUp = false
         Task { @ScreenActor in
             screen.synchronizationClock = nil
         }
@@ -409,6 +458,12 @@ public final actor MediaMixer {
     #if os(iOS) || os(tvOS) || os(visionOS)
     private func setInBackground(_ isInBackground: Bool) {
         self.isInBackground = isInBackground
+        if !isInBackground {
+            // A return to the foreground starts a new series of runtime-error restarts, as the
+            // warning says: the base restarted after every runtime error.
+            runtimeErrorRestartPolicy = CaptureRuntimeErrorRestartPolicy()
+            didWarnRuntimeErrorRestartsUsedUp = false
+        }
         guard #available(tvOS 17.0, *), !session.isMultitaskingCameraAccessEnabled else {
             return
         }
@@ -420,8 +475,58 @@ public final actor MediaMixer {
         }
     }
 
+    /// Attaches the audio capture again after an audio session interruption that ended without
+    /// `.shouldResume` or did not end at all.
+    ///
+    /// The mixer never activates the `AVAudioSession` itself: the app decides when to take the audio
+    /// back (for example once it is active and no call or other audio would be cut) and calls
+    /// `AVAudioSession.sharedInstance().setActive(true)` before this method. Without an active session
+    /// the attached microphone delivers no samples.
     @available(tvOS 17.0, *)
-    private func didAudioSessionInterruption(_ notification: Notification) {
+    @discardableResult
+    public func resumeInterruptedAudio() -> AudioInterruptionResumeResult {
+        guard isAudioInterrupted else {
+            return .notInterrupted
+        }
+        let result = resumeAudioCapture()
+        if result == .resumed {
+            logger.info("Audio resumed after system interruption on request.")
+        }
+        return result
+    }
+
+    /// Attaches the suspended audio devices and, for a running mixer in the foreground, makes sure the
+    /// capture session runs. Ends the interruption only when both hold.
+    @available(tvOS 17.0, *)
+    private func resumeAudioCapture() -> AudioInterruptionResumeResult {
+        if case .rejected(let parts) = audioIO.resumeCapture() {
+            warnAudioResumeFailure("Audio capture could not be attached again after the system interruption: the capture session rejected the \(parts.joined(separator: ", ")).")
+            return .failedToAttach
+        }
+        // In the background the system stops capture; it runs again when the app returns.
+        // `session.isRunning` is the capture intent (`startCapturing()` / `stopCapturing()`).
+        if session.isRunning && captureSessionMode != .manual && !isInBackground {
+            session.startRunningIfNeeded()
+            guard session.isCapturing else {
+                warnAudioResumeFailure("Audio capture is attached again after the system interruption, but the capture session is not running.")
+                return .captureNotRunning
+            }
+        }
+        isAudioInterrupted = false
+        loggedAudioResumeFailure = nil
+        return .resumed
+    }
+
+    private func warnAudioResumeFailure(_ message: String) {
+        guard message != loggedAudioResumeFailure else {
+            return
+        }
+        loggedAudioResumeFailure = message
+        logger.warn(message)
+    }
+
+    @available(tvOS 17.0, *)
+    func didAudioSessionInterruption(_ notification: Notification) {
         guard
             let userInfo = notification.userInfo,
             let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -432,26 +537,82 @@ public final actor MediaMixer {
         case .began:
             // video capture continues even while an incoming call is ringing.
             audioIO.suspend()
+            isAudioInterrupted = true
+            loggedAudioResumeFailure = nil
             session.startRunningIfNeeded()
-            logger.info("Audio suspended due to system interruption.")
+            logger.info("Audio suspended due to system interruption. \(Self.describe(userInfo)) inBackground=\(isInBackground)")
         case .ended:
             let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue ?? 0)
-            if options.contains(.shouldResume) {
-                audioIO.resume()
+            guard options.contains(.shouldResume) else {
+                logger.info("Audio interruption ended without shouldResume. audioInterrupted=\(isAudioInterrupted) \(Self.describe(userInfo))")
+                return
             }
-            logger.info("Audio resumed after system interruption")
+            guard isAudioInterrupted else {
+                logger.info("Audio interruption ended, audio already resumed.")
+                return
+            }
+            if resumeAudioCapture() == .resumed {
+                logger.info("Audio resumed after system interruption")
+            }
         default: ()
         }
     }
+
+    private static func describe(_ userInfo: [AnyHashable: Any]) -> String {
+        userInfo.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ")
+    }
     #endif
+
+    /// Restarts the capture session after a runtime error, bounded by `runtimeErrorRestartPolicy`.
+    ///
+    /// Only a capture session that should run and does not is restarted (and counted): an error
+    /// queued behind a restart that already worked, or one after `stopCapturing()`, changes nothing.
+    @available(tvOS 17.0, *)
+    private func restartCaptureAfterRuntimeError(_ error: AVError, onlyInForeground: Bool) async {
+        guard needsRuntimeErrorRestart(onlyInForeground: onlyInForeground) else {
+            return
+        }
+        guard let delay = runtimeErrorRestartPolicy.nextRestartDelay(now: Self.monotonicSeconds()) else {
+            if !didWarnRuntimeErrorRestartsUsedUp {
+                didWarnRuntimeErrorRestartsUsedUp = true
+                logger.warn("Capture session not restarted after runtime error \(error.errorCode): it already had \(CaptureRuntimeErrorRestartPolicy.maxRestarts) restarts in a row. A runtime error after \(Int(CaptureRuntimeErrorRestartPolicy.quietPeriod)) s without a restart, a return to the foreground or startCapturing() starts it again.")
+            }
+            return
+        }
+        didWarnRuntimeErrorRestartsUsedUp = false
+        if 0 < delay {
+            let captureRun = captureRunGeneration
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            // Stop (and a new capture run), a return to the foreground or another restart may
+            // have settled it meanwhile; a skipped restart is not counted.
+            guard captureRun == captureRunGeneration,
+                  needsRuntimeErrorRestart(onlyInForeground: onlyInForeground) else {
+                return
+            }
+        }
+        runtimeErrorRestartPolicy.recordRestart(now: Self.monotonicSeconds())
+        logger.info("Restarting the capture session after runtime error \(error.errorCode) (restart \(runtimeErrorRestartPolicy.restartsInARow) in a row).")
+        session.startRunningIfNeeded()
+    }
+
+    @available(tvOS 17.0, *)
+    private func needsRuntimeErrorRestart(onlyInForeground: Bool) -> Bool {
+        session.isRunning && !session.isCapturing && !(onlyInForeground && isInBackground)
+    }
+
+    /// Seconds of a clock that keeps counting while the device sleeps, so a locked phone's sleep
+    /// counts towards the policy's quiet period.
+    private static func monotonicSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+    }
 
     @available(tvOS 17.0, *)
     private func sessionRuntimeErrorOccured(_ error: AVError) async {
         switch error.code {
         #if os(iOS) || os(tvOS) || os(visionOS)
         case .mediaServicesWereReset:
-            session.startRunningIfNeeded()
+            await restartCaptureAfterRuntimeError(error, onlyInForeground: false)
         #endif
         #if os(iOS) || os(tvOS) || os(macOS)
         case .unsupportedDeviceActiveFormat:
@@ -479,7 +640,7 @@ public final actor MediaMixer {
         case .unknown:
             // AVFoundationErrorDomain Code=-11800 "The operation could not be completed"
             if error.errorCode == -11800 && !isInBackground {
-                session.startRunningIfNeeded()
+                await restartCaptureAfterRuntimeError(error, onlyInForeground: true)
             }
         default:
             break

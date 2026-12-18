@@ -18,6 +18,48 @@ package struct EncodedMediaPipelineIngressConfiguration: Sendable, Equatable {
     }
 }
 
+/// Decides which video interruptions an ``EncodedMediaPipeline`` absorbs
+/// instead of ending its codec epoch.
+///
+/// ``strict`` (the default) ends the epoch on every codec restart request and
+/// on every mixer ingress overflow. Consumers that cannot take a format change
+/// inside one epoch, such as MP4 segment writers, rely on that.
+///
+/// ``resilient`` is for live transports that announce a changed encoded video
+/// format themselves (RTMP sends a new sequence header):
+/// - a video session that must be recreated while running (input format
+///   change, return from background, end of an audio-session interruption) is
+///   recreated in place; the new session starts with a key frame;
+/// - a raw mixer video frame that does not fit into the bounded ingress is
+///   dropped before it reaches the encoder, so every encoded frame still
+///   references only frames that were encoded.
+///
+/// Audio is strict under both policies: an audio converter restart request and
+/// an audio ingress overflow always end the epoch. Neither policy changes how
+/// encoded-output overflow or encoder failures end an epoch.
+package struct EncodedMediaPipelineRecoveryPolicy: Sendable, Equatable {
+    package static let strict = EncodedMediaPipelineRecoveryPolicy(
+        recreatesVideoSessionOnRestartRequest: false,
+        dropsVideoInputOnIngressOverflow: false
+    )
+
+    package static let resilient = EncodedMediaPipelineRecoveryPolicy(
+        recreatesVideoSessionOnRestartRequest: true,
+        dropsVideoInputOnIngressOverflow: true
+    )
+
+    package let recreatesVideoSessionOnRestartRequest: Bool
+    package let dropsVideoInputOnIngressOverflow: Bool
+
+    package init(
+        recreatesVideoSessionOnRestartRequest: Bool,
+        dropsVideoInputOnIngressOverflow: Bool
+    ) {
+        self.recreatesVideoSessionOnRestartRequest = recreatesVideoSessionOnRestartRequest
+        self.dropsVideoInputOnIngressOverflow = dropsVideoInputOnIngressOverflow
+    }
+}
+
 package typealias EncodedMediaPipelineAsyncOperationScheduler =
     @Sendable (@escaping @Sendable () async -> Void) -> Void
 
@@ -51,12 +93,25 @@ package protocol EncodedMediaPipelineOutgoing: AnyObject, Sendable {
     ) throws
     func appendEncodedAudio(_ audioBuffer: AVAudioBuffer, when: AVAudioTime) throws
     func appendEncodedVideo(_ sampleBuffer: CMSampleBuffer) throws
+    func appendEncodedVideo(
+        _ sampleBuffer: CMSampleBuffer,
+        allowingCodecRestart: Bool
+    ) throws
     func requestVideoKeyFrame()
     func startRunning()
     func stopRunningAndDrain() async throws
 }
 
 extension EncodedMediaPipelineOutgoing {
+    /// An outgoing that cannot recreate its video session keeps the strict
+    /// behaviour.
+    package func appendEncodedVideo(
+        _ sampleBuffer: CMSampleBuffer,
+        allowingCodecRestart: Bool
+    ) throws {
+        try appendEncodedVideo(sampleBuffer)
+    }
+
     package func applyAudioSettings(
         _ settings: AudioCodecSettings,
         allowingCodecRestart: Bool
@@ -105,6 +160,7 @@ public actor EncodedMediaPipeline: MediaMixerOutput {
     public private(set) var videoTrackId: UInt8? = UInt8.max
     public private(set) var audioTrackId: UInt8? = UInt8.max
 
+    nonisolated package let recoveryPolicy: EncodedMediaPipelineRecoveryPolicy
     private let outgoing: any EncodedMediaPipelineOutgoing
     private let audioSampleBufferFactory:
         @Sendable (AVAudioCompressedBuffer, AVAudioTime) -> CMSampleBuffer?
@@ -136,9 +192,17 @@ public actor EncodedMediaPipeline: MediaMixerOutput {
         activeCodecEpoch
     }
 
+    package nonisolated var droppedVideoFrameCountForTesting: Int {
+        mixerIngress.droppedVideoFrameCount
+    }
+
     public init() {
+        recoveryPolicy = .strict
         outgoing = OutgoingStream()
-        mixerIngress = EncodedMediaPipelineIngress(configuration: .realtime)
+        mixerIngress = EncodedMediaPipelineIngress(
+            configuration: .realtime,
+            dropsVideoOverflow: EncodedMediaPipelineRecoveryPolicy.strict.dropsVideoInputOnIngressOverflow
+        )
         audioSampleBufferFactory = { audioBuffer, when in
             audioBuffer.makeCompressedSampleBuffer(when)
         }
@@ -154,6 +218,7 @@ public actor EncodedMediaPipeline: MediaMixerOutput {
     package init(
         outgoing: any EncodedMediaPipelineOutgoing,
         ingressConfiguration: EncodedMediaPipelineIngressConfiguration = .realtime,
+        recoveryPolicy: EncodedMediaPipelineRecoveryPolicy = .strict,
         overflowFailureScheduler:
             @escaping EncodedMediaPipelineAsyncOperationScheduler = { operation in
                 Task {
@@ -169,9 +234,11 @@ public actor EncodedMediaPipeline: MediaMixerOutput {
         testHooks: EncodedMediaPipelineTestHooks = .init(),
         fanoutTestHooks: EncodedMediaOutputFanoutTestHooks = .init()
     ) {
+        self.recoveryPolicy = recoveryPolicy
         self.outgoing = outgoing
         mixerIngress = EncodedMediaPipelineIngress(
-            configuration: ingressConfiguration
+            configuration: ingressConfiguration,
+            dropsVideoOverflow: recoveryPolicy.dropsVideoInputOnIngressOverflow
         )
         self.audioSampleBufferFactory = audioSampleBufferFactory
         self.overflowFailureScheduler = overflowFailureScheduler
@@ -522,7 +589,14 @@ public actor EncodedMediaPipeline: MediaMixerOutput {
     }
 
     private func encodeVideo(_ sampleBuffer: CMSampleBuffer) throws {
-        try outgoing.appendEncodedVideo(sampleBuffer)
+        if recoveryPolicy.recreatesVideoSessionOnRestartRequest {
+            try outgoing.appendEncodedVideo(
+                sampleBuffer,
+                allowingCodecRestart: true
+            )
+        } else {
+            try outgoing.appendEncodedVideo(sampleBuffer)
+        }
     }
 
     private func didEncode(_ sampleBuffer: CMSampleBuffer, codecEpoch: UUID) {
@@ -659,8 +733,16 @@ private final class EncodedMediaPipelineIngress: @unchecked Sendable {
     }
 
     private let configuration: EncodedMediaPipelineIngressConfiguration
+    private let dropsVideoOverflow: Bool
     private let lock = NSLock()
     private var activeEpoch: ActiveEpoch?
+    private var storedDroppedVideoFrameCount = 0
+
+    var droppedVideoFrameCount: Int {
+        lock.withLock {
+            storedDroppedVideoFrameCount
+        }
+    }
 
     fileprivate final class EpochState: @unchecked Sendable {
         private let lock = NSLock()
@@ -684,8 +766,12 @@ private final class EncodedMediaPipelineIngress: @unchecked Sendable {
         }
     }
 
-    init(configuration: EncodedMediaPipelineIngressConfiguration) {
+    init(
+        configuration: EncodedMediaPipelineIngressConfiguration,
+        dropsVideoOverflow: Bool
+    ) {
         self.configuration = configuration
+        self.dropsVideoOverflow = dropsVideoOverflow
     }
 
     func open(
@@ -725,11 +811,19 @@ private final class EncodedMediaPipelineIngress: @unchecked Sendable {
     }
 
     func append(_ sampleBuffer: CMSampleBuffer) {
+        var droppedCount: Int?
         let overflow: (handler: @Sendable (UUID) -> Void, identifier: UUID)? = lock.withLock {
             guard let activeEpoch else {
                 return nil
             }
             guard case .dropped = activeEpoch.videoContinuation.yield(sampleBuffer) else {
+                return nil
+            }
+            if dropsVideoOverflow {
+                // The raw frame never reaches the encoder, so every encoded
+                // frame still references only frames that were encoded.
+                storedDroppedVideoFrameCount += 1
+                droppedCount = storedDroppedVideoFrameCount
                 return nil
             }
             activeEpoch.state.recordOverflowFailure(
@@ -742,6 +836,12 @@ private final class EncodedMediaPipelineIngress: @unchecked Sendable {
         }
         if let overflow {
             overflow.handler(overflow.identifier)
+        }
+        if let droppedCount, Self.isLoggedDropCount(droppedCount) {
+            logger.warn(
+                "Dropped a raw video frame on encoder ingress overflow. Dropped so far:",
+                droppedCount
+            )
         }
     }
 
@@ -766,6 +866,11 @@ private final class EncodedMediaPipelineIngress: @unchecked Sendable {
         if let overflow {
             overflow.handler(overflow.identifier)
         }
+    }
+
+    /// Logs the 1st, 2nd, 4th, 8th, ... drop so a sustained stall cannot flood the log.
+    private static func isLoggedDropCount(_ count: Int) -> Bool {
+        0 < count && count & (count - 1) == 0
     }
 
     func close(_ epoch: Epoch) {

@@ -75,8 +75,12 @@ final class AudioCaptureUnit: CaptureUnit {
                 let capture = try AudioDeviceUnit(track, device: device)
                 capture.setSampleBufferDelegate(self)
                 try? configuration?(capture)
-                session.attachCapture(capture)
                 devices[track] = capture
+                // While suspended the device waits with the others for resumeCapture(), which
+                // the mixer calls and verifies.
+                if !isSuspended {
+                    session.attachCapture(capture)
+                }
             }
         }
     }
@@ -113,13 +117,48 @@ final class AudioCaptureUnit: CaptureUnit {
 
     @available(tvOS 17.0, *)
     func resume() {
+        // As before: nothing to do for a unit that is not suspended.
         guard isSuspended else {
             return
         }
-        for capture in devices.values {
-            session.attachCapture(capture)
+        resumeCapture()
+    }
+
+    /// The result of ``resumeCapture()``.
+    enum ResumeResult: Equatable {
+        case attached
+        /// The session did not take these parts back (input, output, connection).
+        case rejected(_ parts: [String])
+    }
+
+    /// Attaches the suspended devices again in one configuration, and checks that the session
+    /// holds every device (also when the unit is not suspended: a device attached after an
+    /// earlier resume, e.g. by `attachAudio`, is checked too).
+    ///
+    /// When the session does not hold every device, the devices are detached and the unit is
+    /// suspended, so a later call can retry.
+    @available(tvOS 17.0, *)
+    @discardableResult
+    func resumeCapture() -> ResumeResult {
+        if isSuspended {
+            session.configuration { _ in
+                for capture in devices.values {
+                    session.attachCapture(capture)
+                }
+            }
+        }
+        let rejectedParts = devices.values.flatMap { session.detachedParts(of: $0) }
+        guard rejectedParts.isEmpty else {
+            session.configuration { _ in
+                for capture in devices.values {
+                    session.detachCapture(capture)
+                }
+            }
+            isSuspended = true
+            return .rejected(rejectedParts)
         }
         isSuspended = false
+        return .attached
     }
 
     func finish() {

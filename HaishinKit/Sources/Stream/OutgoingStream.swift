@@ -185,6 +185,21 @@ package final class OutgoingStream: @unchecked Sendable {
         try videoCodec.appendOrThrow(sampleBuffer)
     }
 
+    package func appendEncodedVideo(
+        _ sampleBuffer: CMSampleBuffer,
+        allowingCodecRestart: Bool
+    ) throws {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        captureInputFormatLocked(sampleBuffer)
+        try videoCodec.appendOrThrow(
+            sampleBuffer,
+            allowingSessionRecreation: allowingCodecRestart
+        )
+    }
+
     package func captureInputFormat(_ sampleBuffer: CMSampleBuffer) {
         lock.withLock {
             captureInputFormatLocked(sampleBuffer)

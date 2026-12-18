@@ -79,6 +79,16 @@ final class VideoCodec {
         try append(sampleBuffer, allowsSessionRecreation: false)
     }
 
+    func appendOrThrow(
+        _ sampleBuffer: CMSampleBuffer,
+        allowingSessionRecreation: Bool
+    ) throws {
+        try append(
+            sampleBuffer,
+            allowsSessionRecreation: allowingSessionRecreation
+        )
+    }
+
     private func append(
         _ sampleBuffer: CMSampleBuffer,
         allowsSessionRecreation: Bool
@@ -96,12 +106,20 @@ final class VideoCodec {
             } else {
                 .compression
             }
+            let newSession: any VTSessionConvertible
             if let sessionFactory {
-                session = try sessionFactory(mode, self)
+                newSession = try sessionFactory(mode, self)
             } else {
-                session = try mode.makeSession(self)
+                newSession = try mode.makeSession(self)
             }
+            if session != nil {
+                logger.info("Recreating the video codec session inside a running epoch.")
+            }
+            // Rotate the failure token before the replaced session is
+            // invalidated, so a failure it reports while being torn down
+            // cannot end the epoch that continues with the new session.
             terminalFailureToken = terminalFailures.beginSession()
+            session = newSession
         }
         guard let session, let continuation else {
             return
